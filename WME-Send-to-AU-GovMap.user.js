@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Send to AU GovMap
 // @namespace    https://github.com/DeviateFromThePlan/WME-Send-to-AU-GovMap
-// @version      2026.09.22.02
+// @version      2026.12.25.01
 // @description  Opens your government's map to the coordinates currently in WME.
 // @author       DeviateFromThePlan, maporaptor & lacmacca
 // @license      MIT
@@ -406,9 +406,7 @@
     const RELEASE_NOTES = '<br><a href="https://github.com/DeviateFromThePlan/WME-Send-to-AU-GovMap/releases" target="_blank"><img src="https://simpleicons.org/icons/github.svg" width=10> View Release Notes</a>';
     const UPDATE_NOTES = [
         '<h4><u>New features:</u></h4><ul>',
-        '<li>NT, QLD, VIC and SA now only show the layers Waze editors are allowed to use. Tick "Show all layers" to see everything.</li>',
-        '<li>NT: NR Maps opens with the recommended layers on and the Coastline basemap.</li>',
-        '<li>QLD: the Imagery basemap stays on, for getting your bearings only.</li>',
+        '<li>WME Studio: right-click menus now include "Open in GovMap" which will load the government map in the location where the cursor is.</li>',
         '</ul>',
     ].join('');
 
@@ -436,7 +434,7 @@
         return false;
     }
 
-    function openGovMap() {
+    function openGovMap(position) {
         // Both getters return null when the map centre is over water, so check
         // for that before reading .name - and before the country check, or open
         // ocean gets reported as an unsupported country.
@@ -458,7 +456,7 @@
             return;
         }
 
-        const center = wmeSDK.Map.getMapCenter();
+        const center = position || wmeSDK.Map.getMapCenter();
         if (!center || !Number.isFinite(center.lat) || !Number.isFinite(center.lon)) {
             warn('Could not read the current map position. Try panning the map and clicking again.');
             return;
@@ -498,6 +496,228 @@
         mousePosition.parentNode.insertBefore(link, mousePosition.nextSibling);
     }
 
+    /**
+     * The WGS84 position under a mouse event, using the SDK's own pixel
+     * conversion (pixels are relative to the map viewport's top-left corner).
+     * Returns null when the event wasn't on the map itself, e.g. it was on a
+     * menu or panel floating over it.
+     */
+    function lonLatFromEvent(event) {
+        try {
+            const viewport = wmeSDK.Map.getMapViewportElement();
+            const target = (event.composedPath && event.composedPath()[0]) || event.target;
+            if (!viewport || !target || !viewport.contains(target)) return null;
+            const rect = viewport.getBoundingClientRect();
+            const ll = wmeSDK.Map.getLonLatFromMapPixel({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+            if (ll && Number.isFinite(ll.lat) && Number.isFinite(ll.lon)) return { lat: ll.lat, lon: ll.lon };
+        } catch (err) {
+            log('Could not read the position of the click:', err);
+        }
+        return null;
+    }
+
+    let lastMouseLonLat = null;
+
+    function trackMousePosition() {
+        wmeSDK.Events.on({
+            eventName: 'wme-map-mouse-move',
+            eventHandler: (e) => {
+                if (e && e.lonLat) lastMouseLonLat = { lat: e.lonLat.lat, lon: e.lonLat.lon };
+            },
+        });
+    }
+
+    // ------------------------------------------------------------------
+    //  WME Studio right-click menu integration (best effort)
+    // ------------------------------------------------------------------
+    // WME Studio draws its own right-click menu and has no documented hook for
+    // other scripts, so this clones one of its existing rows (which keeps
+    // Studio's styling) and slots the copy in after "Open in Google Maps".
+    // It relies on that row's English label.
+
+    const STUDIO_ANCHOR = 'open in google maps';
+    const STUDIO_ITEM_ATTR = 'data-govmap-item';
+    let rightClickLonLat = null;
+
+    function deepFind(predicate, root = document) {
+        const scan = (scope) => {
+            for (const el of scope.querySelectorAll('span,div,a,button,li,p,label')) {
+                if (predicate(el)) return el;
+            }
+            for (const el of scope.querySelectorAll('*')) {
+                if (el.shadowRoot) {
+                    const hit = scan(el.shadowRoot);
+                    if (hit) return hit;
+                }
+            }
+            return null;
+        };
+        return scan(root);
+    }
+
+    const labelIs = (el, wanted) => (el.textContent || '').trim().toLowerCase() === wanted
+        && ![...el.children].some((child) => (child.textContent || '').trim().toLowerCase() === wanted);
+
+    function findStudioAnchorLabel() {
+        return deepFind((el) => labelIs(el, STUDIO_ANCHOR) && isVisible(el) && !el.closest(`[${STUDIO_ITEM_ATTR}]`));
+    }
+
+    /** The menu row that holds `label`: the highest ancestor that still has no text-bearing sibling. */
+    function rowOf(label) {
+        let row = label;
+        while (row.parentElement) {
+            const textSiblings = [...row.parentElement.children].filter((c) => (c.textContent || '').trim());
+            if (textSiblings.length >= 2) break;
+            row = row.parentElement;
+        }
+        return row;
+    }
+
+    function buildStudioItem(row) {
+        const clone = row.cloneNode(true);
+        clone.setAttribute(STUDIO_ITEM_ATTR, '1');
+        for (const el of [clone, ...clone.querySelectorAll('*')]) {
+            el.removeAttribute('id');
+            el.removeAttribute('href');
+            el.removeAttribute('target');
+            el.removeAttribute('onclick');
+            for (const attr of [...el.attributes]) {
+                if (/^data-.*(action|command|cmd|id|key|href|url|link|target)/i.test(attr.name)) el.removeAttribute(attr.name);
+            }
+        }
+
+        const cloneLabel = [clone, ...clone.querySelectorAll('*')].find((el) => labelIs(el, STUDIO_ANCHOR));
+        if (cloneLabel) cloneLabel.textContent = 'Open in GovMap';
+
+        const icon = clone.querySelector('svg,img,i,[class*="icon" i]');
+        if (icon) {
+            const size = Math.round(row.querySelector('svg,img,i,[class*="icon" i]')?.getBoundingClientRect().width) || 20;
+            const flag = document.createElement('span');
+            flag.textContent = '🇦🇺';
+            flag.style.cssText = `display:inline-flex;align-items:center;justify-content:center;`
+                + `width:${size}px;min-width:${size}px;font-size:${Math.round(size * 0.85)}px;line-height:1;`;
+            icon.replaceWith(flag);
+        }
+
+        const closeMenu = () => {
+            for (const target of [document, window]) {
+                for (const type of ['keydown', 'keyup']) {
+                    target.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+                }
+            }
+        };
+        clone.style.cursor = 'pointer';
+        clone.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const pos = rightClickLonLat;
+            closeMenu();
+            try {
+                openGovMap(pos);
+            } catch (err) {
+                log('Studio menu error:', err);
+                WazeWrap.Alerts.error(ScriptName, `Something went wrong: ${err && err.message ? err.message : err}`);
+            }
+        });
+        return clone;
+    }
+
+    let stopStudioWatch = null;
+
+    /**
+     * Studio re-draws its menu (as it loads data and as the pointer moves), and
+     * each re-draw throws away anything added to it. So after a right-click we
+     * keep watching and put the item back whenever it goes missing, until the
+     * menu has closed.
+     */
+    function onRightClickForStudio(event) {
+        // Only a click on the map sets the position (lonLatFromEvent gives null
+        // for anything else), so a right-click on the menu itself can't
+        // overwrite where the menu was opened.
+        if (event && event.type === 'keydown') {
+            rightClickLonLat = lastMouseLonLat;
+        } else if (event) {
+            const clicked = lonLatFromEvent(event);
+            if (clicked) rightClickLonLat = clicked;
+        }
+        if (stopStudioWatch) stopStudioWatch();
+
+        const startedAt = Date.now();
+        const menuSelector = '[role="menu"],[class*="context" i]';
+        let menuRoot = null;
+        let seen = false;
+        let goneSince = 0;
+        let frameQueued = false;
+        let inserts = 0;
+
+        const check = () => {
+            frameQueued = false;
+            const anchor = (el) => labelIs(el, STUDIO_ANCHOR) && isVisible(el) && !el.closest(`[${STUDIO_ITEM_ATTR}]`);
+            const label = (menuRoot && menuRoot.isConnected && deepFind(anchor, menuRoot)) || findStudioAnchorLabel();
+
+            if (label) {
+                seen = true;
+                goneSince = 0;
+                const row = rowOf(label);
+                menuRoot = label.closest(menuSelector) || (row.parentElement && row.parentElement.parentElement) || row.parentElement;
+                if (row.parentNode && !row.parentNode.querySelector(`[${STUDIO_ITEM_ATTR}]`)) {
+                    row.after(buildStudioItem(row));
+                    inserts += 1;
+                    log(`Studio menu: GovMap item added (${inserts}x for this menu)`);
+                }
+            } else if (seen) {
+                if (!goneSince) goneSince = Date.now();
+                if (Date.now() - goneSince > 800) stop();
+            } else if (Date.now() - startedAt > 2000) {
+                stop(); // no Studio-style menu came up
+            }
+        };
+
+        const observer = new MutationObserver(() => {
+            if (frameQueued) return;
+            frameQueued = true;
+            requestAnimationFrame(check);
+        });
+        const ticker = setInterval(check, 250);
+        const hardStop = setTimeout(() => stop(), 120000);
+
+        function stop() {
+            observer.disconnect();
+            clearInterval(ticker);
+            clearTimeout(hardStop);
+            if (stopStudioWatch === stop) stopStudioWatch = null;
+        }
+
+        stopStudioWatch = stop;
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+        check();
+    }
+
+    function addStudioMenuItem() {
+        const arm = (event) => {
+            // WME Studio marks the page while it is running. Without it (not
+            // installed, or switched off) there is nothing to add to.
+            if (document.documentElement.getAttribute('data-wme-studio') !== 'on') return;
+            try {
+                onRightClickForStudio(event);
+            } catch (err) {
+                log('Studio menu integration failed:', err);
+            }
+        };
+        // Studio runs first and may swallow the contextmenu event before this
+        // script sees it, so also react to the right mouse button itself.
+        for (const type of ['pointerdown', 'mousedown', 'mouseup']) {
+            window.addEventListener(type, (event) => {
+                if (event.button === 2) arm(event);
+            }, true);
+        }
+        window.addEventListener('contextmenu', arm, true);
+        // Keyboard way of opening a context menu.
+        window.addEventListener('keydown', (event) => {
+            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) arm(event);
+        }, true);
+    }
+
     function initWME() {
         if (initialised) return;
         initialised = true;
@@ -505,6 +725,8 @@
 
         WazeWrap.Interface.ShowScriptUpdate(ScriptName, ScriptVersion, UPDATE_NOTES + RELEASE_NOTES, '');
         addFooterButton();
+        trackMousePosition();
+        addStudioMenuItem();
 
         log('Done');
     }
